@@ -1,5 +1,7 @@
 # DeepSeek Codex Adapter
 
+[中文说明](README.zh-CN.md)
+
 `DeepSeek Codex Adapter` is a small local proxy that lets Codex CLI talk to DeepSeek through an OpenAI-compatible `/v1/responses` interface.
 
 Request flow:
