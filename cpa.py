@@ -13,6 +13,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from collections import OrderedDict
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -57,6 +58,7 @@ _TOOL_REASONING_CACHE_LIMIT = 256
 _tool_reasoning_cache: "OrderedDict[str, str]" = OrderedDict()
 _MESSAGE_REASONING_CACHE_LIMIT = 256
 _message_reasoning_cache: "OrderedDict[str, str]" = OrderedDict()
+CPA_STATE_PATH = Path(os.environ.get("CPA_STATE_PATH", ".cpa_state.json"))
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -162,6 +164,30 @@ def _stringify_json(value: Any) -> str:
     return str(value)
 
 
+def _normalize_session_id(session_id: str | None) -> str:
+    return str(session_id or "").strip() or "global"
+
+
+def _cache_key(session_id: str | None, key: str) -> str:
+    return f"{_normalize_session_id(session_id)}::{key}"
+
+
+def _extract_session_id(request: Request) -> str:
+    direct = request.headers.get("session_id")
+    if direct:
+        return direct
+    metadata = request.headers.get("x-codex-turn-metadata", "")
+    if metadata:
+        try:
+            parsed = json.loads(metadata)
+        except json.JSONDecodeError:
+            parsed = {}
+        session_id = parsed.get("session_id")
+        if session_id:
+            return str(session_id)
+    return "global"
+
+
 def _convert_assistant_tool_call(tc: dict) -> dict | None:
     """Responses/OpenAI tool call item -> DeepSeek chat tool_call."""
     if not isinstance(tc, dict):
@@ -194,7 +220,7 @@ def _convert_assistant_tool_call(tc: dict) -> dict | None:
     }
 
 
-def responses_to_chat(body: dict) -> dict:
+def responses_to_chat(body: dict, session_id: str = "global") -> dict:
     """OpenAI Responses API request → DeepSeek Chat Completions request."""
     messages: list[dict[str, Any]] = []
     pending_tool_calls: list[dict[str, Any]] = []
@@ -210,7 +236,7 @@ def responses_to_chat(body: dict) -> dict:
         if pending_tool_calls:
             msg: dict[str, Any] = {"role": "assistant", "content": "", "tool_calls": pending_tool_calls}
             reasoning_to_attach = pending_reasoning_content or _lookup_cached_reasoning(
-                [tc.get("id", "") for tc in pending_tool_calls]
+                session_id, [tc.get("id", "") for tc in pending_tool_calls]
             )
             if reasoning_to_attach:
                 msg["reasoning_content"] = reasoning_to_attach
@@ -256,7 +282,7 @@ def responses_to_chat(body: dict) -> dict:
 
             flush_pending_tool_calls()
             msg: dict[str, Any] = {"role": "assistant", "content": content_text}
-            reasoning_to_attach = item_reasoning or _lookup_cached_message_reasoning(content_text)
+            reasoning_to_attach = item_reasoning or _lookup_cached_message_reasoning(session_id, content_text)
             if reasoning_to_attach:
                 msg["reasoning_content"] = reasoning_to_attach
                 pending_reasoning_content = ""
@@ -352,41 +378,115 @@ def _summarize_input_item(item: dict) -> dict[str, Any]:
     return summary
 
 
-def _remember_tool_reasoning(call_id: str, reasoning_content: str):
+def _summarize_input_ids(input_items: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "item_ids": [str(item.get("id")) for item in input_items if item.get("id")],
+        "call_ids": [
+            str(item.get("call_id") or item.get("tool_call_id"))
+            for item in input_items
+            if item.get("call_id") or item.get("tool_call_id")
+        ],
+        "previous_response_id": input_items[0].get("response_id") if input_items and isinstance(input_items[0], dict) else None,
+    }
+
+
+def _summarize_output_ids(output_items: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "message_ids": [
+            str(item.get("id"))
+            for item in output_items
+            if item.get("type") == "message" and item.get("id")
+        ],
+        "function_call_ids": [
+            str(item.get("call_id") or item.get("id"))
+            for item in output_items
+            if item.get("type") == "function_call" and (item.get("call_id") or item.get("id"))
+        ],
+    }
+
+
+def _trim_ordered_cache(cache: "OrderedDict[str, str]", limit: int):
+    while len(cache) > limit:
+        cache.popitem(last=False)
+
+
+def _save_state():
+    state = {
+        "tool_reasoning_cache": list(_tool_reasoning_cache.items()),
+        "message_reasoning_cache": list(_message_reasoning_cache.items()),
+    }
+    tmp_path = CPA_STATE_PATH.with_suffix(f"{CPA_STATE_PATH.suffix}.tmp")
+    try:
+        if CPA_STATE_PATH.parent and not CPA_STATE_PATH.parent.exists():
+            CPA_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        tmp_path.replace(CPA_STATE_PATH)
+    except OSError as exc:
+        _log(f"WARNING: failed to persist state to {CPA_STATE_PATH}: {exc}")
+
+
+def _load_state():
+    if not CPA_STATE_PATH.exists():
+        return
+    try:
+        raw = json.loads(CPA_STATE_PATH.read_text(encoding="utf-8"))
+        _tool_reasoning_cache.clear()
+        _message_reasoning_cache.clear()
+        for key, value in raw.get("tool_reasoning_cache", []):
+            if key and value:
+                _tool_reasoning_cache[str(key)] = str(value)
+        for key, value in raw.get("message_reasoning_cache", []):
+            if key and value:
+                _message_reasoning_cache[str(key)] = str(value)
+        _trim_ordered_cache(_tool_reasoning_cache, _TOOL_REASONING_CACHE_LIMIT)
+        _trim_ordered_cache(_message_reasoning_cache, _MESSAGE_REASONING_CACHE_LIMIT)
+        _log(
+            f"Loaded state from {CPA_STATE_PATH} "
+            f"(tool_cache={len(_tool_reasoning_cache)} message_cache={len(_message_reasoning_cache)})"
+        )
+    except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+        _log(f"WARNING: failed to load state from {CPA_STATE_PATH}: {exc}")
+
+
+def _remember_tool_reasoning(session_id: str, call_id: str, reasoning_content: str):
     if not call_id or not reasoning_content:
         return
-    _tool_reasoning_cache[call_id] = reasoning_content
-    _tool_reasoning_cache.move_to_end(call_id)
-    while len(_tool_reasoning_cache) > _TOOL_REASONING_CACHE_LIMIT:
-        _tool_reasoning_cache.popitem(last=False)
+    cache_key = _cache_key(session_id, call_id)
+    _tool_reasoning_cache[cache_key] = reasoning_content
+    _tool_reasoning_cache.move_to_end(cache_key)
+    _trim_ordered_cache(_tool_reasoning_cache, _TOOL_REASONING_CACHE_LIMIT)
+    _save_state()
 
 
-def _remember_message_reasoning(content_text: str, reasoning_content: str):
+def _remember_message_reasoning(session_id: str, content_text: str, reasoning_content: str):
     if not content_text or not reasoning_content:
         return
-    _message_reasoning_cache[content_text] = reasoning_content
-    _message_reasoning_cache.move_to_end(content_text)
-    while len(_message_reasoning_cache) > _MESSAGE_REASONING_CACHE_LIMIT:
-        _message_reasoning_cache.popitem(last=False)
+    cache_key = _cache_key(session_id, content_text)
+    _message_reasoning_cache[cache_key] = reasoning_content
+    _message_reasoning_cache.move_to_end(cache_key)
+    _trim_ordered_cache(_message_reasoning_cache, _MESSAGE_REASONING_CACHE_LIMIT)
+    _save_state()
 
 
-def _lookup_cached_reasoning(call_ids: list[str]) -> str:
+def _lookup_cached_reasoning(session_id: str, call_ids: list[str]) -> str:
     for call_id in call_ids:
         if not call_id:
             continue
-        reasoning = _tool_reasoning_cache.get(call_id, "")
+        cache_key = _cache_key(session_id, call_id)
+        reasoning = _tool_reasoning_cache.get(cache_key, "")
         if reasoning:
-            _tool_reasoning_cache.move_to_end(call_id)
+            _tool_reasoning_cache.move_to_end(cache_key)
             return reasoning
     return ""
 
 
-def _lookup_cached_message_reasoning(content_text: str) -> str:
+def _lookup_cached_message_reasoning(session_id: str, content_text: str) -> str:
     if not content_text:
         return ""
-    reasoning = _message_reasoning_cache.get(content_text, "")
+    cache_key = _cache_key(session_id, content_text)
+    reasoning = _message_reasoning_cache.get(cache_key, "")
     if reasoning:
-        _message_reasoning_cache.move_to_end(content_text)
+        _message_reasoning_cache.move_to_end(cache_key)
     return reasoning
 
 
@@ -395,10 +495,11 @@ def _lookup_cached_message_reasoning(content_text: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-async def stream_adapter(client: httpx.AsyncClient, payload: dict):
+async def stream_adapter(client: httpx.AsyncClient, payload: dict, session_id: str):
     """POST to DeepSeek with streaming; convert every SSE chunk → Responses API SSE."""
     response_id = _generate_id()
     t0 = time.time()
+    upstream_response_id: str | None = None
 
     # Track output items that have been opened
     msg_is_open = False
@@ -450,6 +551,9 @@ async def stream_adapter(client: httpx.AsyncClient, payload: dict):
                     chunk = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
+
+                if not upstream_response_id and chunk.get("id"):
+                    upstream_response_id = str(chunk["id"])
 
                 choices = chunk.get("choices", [])
                 if not choices:
@@ -544,7 +648,7 @@ async def stream_adapter(client: httpx.AsyncClient, payload: dict):
                     for idx in sorted(pending_tool_calls.keys()):
                         tc_entry = pending_tool_calls[idx]
                         if full_reasoning:
-                            _remember_tool_reasoning(tc_entry["id"], full_reasoning)
+                            _remember_tool_reasoning(session_id, tc_entry["id"], full_reasoning)
                         if tc_entry["delta_open"]:
                             yield emit("response.function_call_arguments.done", {
                                 "item_id": tc_entry["id"], "name": tc_entry["name"], "arguments": tc_entry["arguments"]
@@ -562,8 +666,11 @@ async def stream_adapter(client: httpx.AsyncClient, payload: dict):
                             })
                     # Build final output list
                     if full_text and full_reasoning:
-                        _remember_message_reasoning(full_text, full_reasoning)
-                    all_output = _build_output(msg_is_open, full_text, full_reasoning, pending_tool_calls)
+                        _remember_message_reasoning(session_id, full_text, full_reasoning)
+                    message_id = current_msg_id or (_generate_id("msg") if full_reasoning else None)
+                    all_output = _build_output(
+                        msg_is_open, full_text, full_reasoning, pending_tool_calls, message_id=message_id
+                    )
                     fr_payload: dict[str, Any] = {
                         "id": response_id, "status": "completed", "output": all_output,
                         "usage": _estimate_usage(payload, full_text, full_reasoning),
@@ -571,6 +678,10 @@ async def stream_adapter(client: httpx.AsyncClient, payload: dict):
                     if full_reasoning:
                         fr_payload["reasoning_content"] = full_reasoning
                     yield emit("response.completed", {"response": fr_payload})
+                    _log(
+                        f"  output_ids response_id={response_id} upstream_id={upstream_response_id} "
+                        f"{json.dumps(_summarize_output_ids(all_output), ensure_ascii=False)}"
+                    )
                     _log(f"Stream finished via finish_reason=tool_calls — tool_calls={len(pending_tool_calls)} text={len(full_text)} reasoning={len(full_reasoning)} output_types={[o.get('type','?') for o in all_output]}")
                     return
 
@@ -605,7 +716,7 @@ async def stream_adapter(client: httpx.AsyncClient, payload: dict):
     for idx in sorted(pending_tool_calls.keys()):
         tc_entry = pending_tool_calls[idx]
         if full_reasoning:
-            _remember_tool_reasoning(tc_entry["id"], full_reasoning)
+            _remember_tool_reasoning(session_id, tc_entry["id"], full_reasoning)
         if tc_entry["delta_open"]:
             yield emit("response.function_call_arguments.done", {
                 "item_id": tc_entry["id"], "name": tc_entry["name"], "arguments": tc_entry["arguments"]
@@ -624,8 +735,11 @@ async def stream_adapter(client: httpx.AsyncClient, payload: dict):
 
     # Final completed event
     if full_text and full_reasoning:
-        _remember_message_reasoning(full_text, full_reasoning)
-    all_output = _build_output(msg_is_open, full_text, full_reasoning, pending_tool_calls)
+        _remember_message_reasoning(session_id, full_text, full_reasoning)
+    message_id = current_msg_id or (_generate_id("msg") if full_reasoning else None)
+    all_output = _build_output(
+        msg_is_open, full_text, full_reasoning, pending_tool_calls, message_id=message_id
+    )
     usage = _estimate_usage(payload, full_text, full_reasoning)
     completed_payload: dict[str, Any] = {
         "id": response_id,
@@ -636,36 +750,43 @@ async def stream_adapter(client: httpx.AsyncClient, payload: dict):
     if full_reasoning:
         completed_payload["reasoning_content"] = full_reasoning
     yield emit("response.completed", {"response": completed_payload})
+    _log(
+        f"  output_ids response_id={response_id} upstream_id={upstream_response_id} "
+        f"{json.dumps(_summarize_output_ids(all_output), ensure_ascii=False)}"
+    )
     _log(f"Response {response_id} completed — {len(all_output)} output items ({[o.get('type','?') for o in all_output]}), estimated usage {usage}")
 
 
-def _build_output(msg_is_open: bool, full_text: str, full_reasoning: str, pending_tool_calls: dict[int, dict]) -> list[dict]:
+def _build_output(
+    msg_is_open: bool,
+    full_text: str,
+    full_reasoning: str,
+    pending_tool_calls: dict[int, dict],
+    message_id: str | None = None,
+) -> list[dict]:
     """Build the output array for response.completed in correct order."""
     output: list[dict] = []
-    for idx in sorted(pending_tool_calls.keys()):
-        tc = pending_tool_calls[idx]
-        if tc["item_open"]:
-            # output.append({
-            #     "type": "function_call", "id": tc["id"],
-            #     "name": tc["name"], "arguments": tc["arguments"],
-            #     "status": "completed",
-            # })
-            output.append({
-                "type": "function_call",
-                "id": tc["id"],
-                "call_id": tc["id"],   # ← 补上
-                "name": tc["name"],
-                "arguments": tc["arguments"],
-                "status": "completed",
-            })
     if msg_is_open or full_reasoning:
         message_item: dict[str, Any] = {
             "type": "message", "role": "assistant",
             "content": [{"type": "output_text", "text": full_text}],
         }
+        if message_id:
+            message_item["id"] = message_id
         if full_reasoning:
             message_item["reasoning_content"] = full_reasoning
         output.append(message_item)
+    for idx in sorted(pending_tool_calls.keys()):
+        tc = pending_tool_calls[idx]
+        if tc["item_open"]:
+            output.append({
+                "type": "function_call",
+                "id": tc["id"],
+                "call_id": tc["id"],
+                "name": tc["name"],
+                "arguments": tc["arguments"],
+                "status": "completed",
+            })
     return output
 
 
@@ -680,22 +801,31 @@ def _estimate_usage(payload: dict, full_text: str, full_reasoning: str) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def build_responses_response(ds_response: dict, model: str) -> dict:
+def build_responses_response(ds_response: dict, model: str, session_id: str) -> dict:
     choice = ds_response["choices"][0]
     msg = choice["message"]
     reasoning_content: str = msg.get("reasoning_content") or ""
     content_text: str = msg.get("content") or ""
+    message_id = _generate_id("msg")
 
     output: list[dict] = []
 
     if content_text:
         if reasoning_content:
-            _remember_message_reasoning(content_text, reasoning_content)
-        output.append({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": content_text}]})
+            _remember_message_reasoning(session_id, content_text, reasoning_content)
+        message_item: dict[str, Any] = {
+            "type": "message",
+            "id": message_id,
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": content_text}],
+        }
+        if reasoning_content:
+            message_item["reasoning_content"] = reasoning_content
+        output.append(message_item)
 
     for tc in msg.get("tool_calls") or []:
         if reasoning_content:
-            _remember_tool_reasoning(tc["id"], reasoning_content)
+            _remember_tool_reasoning(session_id, tc["id"], reasoning_content)
         output.append({"type": "function_call", "id": tc["id"], "call_id": tc["id"], "name": tc["function"]["name"], "arguments": tc["function"]["arguments"], "status": "completed"})
 
     result: dict[str, Any] = {
@@ -723,6 +853,7 @@ _http_client: httpx.AsyncClient | None = None
 async def lifespan(app: FastAPI):
     global _http_client
     _http_client = httpx.AsyncClient(timeout=120)
+    _load_state()
     api_key = os.environ.get("DEEPSEEK_API_BALANCE_KEY", "")
     if not api_key:
         _log("WARNING: DEEPSEEK_API_BALANCE_KEY is not set!")
@@ -745,7 +876,14 @@ app = FastAPI(title="CPA — Codex Proxy Adapter for DeepSeek", lifespan=lifespa
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "deepseek_key_set": bool(os.environ.get("DEEPSEEK_API_BALANCE_KEY")), "models": list(_DEEPSEEK_MODELS)}
+    return {
+        "status": "ok",
+        "deepseek_key_set": bool(os.environ.get("DEEPSEEK_API_BALANCE_KEY")),
+        "models": list(_DEEPSEEK_MODELS),
+        "state_path": str(CPA_STATE_PATH),
+        "tool_reasoning_cache_size": len(_tool_reasoning_cache),
+        "message_reasoning_cache_size": len(_message_reasoning_cache),
+    }
 
 
 @app.get("/v1/models")
@@ -766,25 +904,33 @@ async def get_model(model_id: str):
 @app.post("/v1/responses")
 async def proxy_responses(request: Request):
     body = await request.json()
+    session_id = _extract_session_id(request)
     stream = body.get("stream", False)
     model = str(body.get("model", ""))
-    n_input = len(body.get("input", []))
+    input_items = body.get("input", [])
+    n_input = len(input_items)
     n_tools = len(body.get("tools", []))
     has_instructions = "instructions" in body
     reasoning = body.get("reasoning")
+    previous_response_id = body.get("previous_response_id")
 
     _log(f"← {request.client.host if request.client else '?'} "
+         f"session={session_id} "
          f"model={model} stream={stream} "
          f"input={n_input} tools={n_tools} instructions={has_instructions} "
          f"reasoning={reasoning}")
-    _log(f"  input_summary={json.dumps([_summarize_input_item(item) for item in body.get('input', [])], ensure_ascii=False)}")
+    _log(f"  input_summary={json.dumps([_summarize_input_item(item) for item in input_items], ensure_ascii=False)}")
+    _log(
+        f"  input_ids previous_response_id={previous_response_id} "
+        f"{json.dumps(_summarize_input_ids(input_items), ensure_ascii=False)}"
+    )
 
-    payload = responses_to_chat(body)
+    payload = responses_to_chat(body, session_id=session_id)
     client = get_client()
 
     if stream:
         return StreamingResponse(
-            stream_adapter(client, payload),
+            stream_adapter(client, payload, session_id=session_id),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
@@ -808,8 +954,12 @@ async def proxy_responses(request: Request):
     ds_data = resp.json()
     _log(f"DeepSeek 200 OK in {time.time()-t0:.1f}s — "
          f"usage={ds_data.get('usage', {})}")
-
-    return build_responses_response(ds_data, payload["model"])
+    result = build_responses_response(ds_data, payload["model"], session_id=session_id)
+    _log(
+        f"  output_ids session={session_id} response_id={result.get('id')} upstream_id={ds_data.get('id')} "
+        f"{json.dumps(_summarize_output_ids(result.get('output', [])), ensure_ascii=False)}"
+    )
+    return result
 
 
 # ---------------------------------------------------------------------------
