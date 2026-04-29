@@ -24,9 +24,48 @@ from fastapi.responses import JSONResponse, StreamingResponse
 # Configuration
 # ---------------------------------------------------------------------------
 
-DEEPSEEK_BASE = "https://api.deepseek.com/v1"
-CPA_HOST = os.environ.get("CPA_HOST", "0.0.0.0")
-CPA_PORT = int(os.environ.get("CPA_PORT", "8080"))
+_APP_DIR = Path(__file__).resolve().parent
+_DOTENV_PATH = _APP_DIR / ".env"
+
+
+def _load_dotenv(path: Path) -> dict[str, str]:
+    """Load a minimal KEY=VALUE .env file without mutating os.environ."""
+    if not path.exists():
+        return {}
+
+    values: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if not key:
+            continue
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1]
+        values[key] = value
+    return values
+
+
+_DOTENV = _load_dotenv(_DOTENV_PATH)
+
+
+def _config(name: str, default: str = "") -> str:
+    """Read config from .env first, then process environment, then default."""
+    if name in _DOTENV:
+        return _DOTENV[name]
+    return os.environ.get(name, default)
+
+
+DEEPSEEK_BASE = _config("DEEPSEEK_BASE", "https://api.deepseek.com/v1")
+CPA_HOST = _config("CPA_HOST", "0.0.0.0")
+CPA_PORT = int(_config("CPA_PORT", "8080"))
 
 THINKING_MODE_FORBIDDEN = {"logprobs", "top_logprobs"}
 THINKING_MODE_IGNORED = {"temperature", "top_p", "presence_penalty", "frequency_penalty"}
@@ -58,7 +97,7 @@ _TOOL_REASONING_CACHE_LIMIT = 256
 _tool_reasoning_cache: "OrderedDict[str, str]" = OrderedDict()
 _MESSAGE_REASONING_CACHE_LIMIT = 256
 _message_reasoning_cache: "OrderedDict[str, str]" = OrderedDict()
-CPA_STATE_PATH = Path(os.environ.get("CPA_STATE_PATH", ".cpa_state.json"))
+CPA_STATE_PATH = Path(_config("CPA_STATE_PATH", ".cpa_state.json"))
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -71,7 +110,7 @@ def _log(msg: str):
 
 
 def _get_headers() -> dict:
-    api_key = os.environ.get("DEEPSEEK_API_BALANCE_KEY", "")
+    api_key = _config("DEEPSEEK_API_BALANCE_KEY", "")
     return {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -515,7 +554,7 @@ async def stream_adapter(client: httpx.AsyncClient, payload: dict, session_id: s
     #   delta_open = function_call_arguments.delta has been sent
 
     event_counts: dict[str, int] = {}
-    debug = os.environ.get("CPA_DEBUG", "").lower() in ("1", "true", "yes")
+    debug = _config("CPA_DEBUG", "").lower() in ("1", "true", "yes")
 
     def emit(etype: str, data: dict) -> str:
         event_counts[etype] = event_counts.get(etype, 0) + 1
@@ -854,9 +893,11 @@ async def lifespan(app: FastAPI):
     global _http_client
     _http_client = httpx.AsyncClient(timeout=120)
     _load_state()
-    api_key = os.environ.get("DEEPSEEK_API_BALANCE_KEY", "")
+    api_key = _config("DEEPSEEK_API_BALANCE_KEY", "")
     if not api_key:
         _log("WARNING: DEEPSEEK_API_BALANCE_KEY is not set!")
+    elif _DOTENV_PATH.exists():
+        _log(f"Loaded configuration from {_DOTENV_PATH}")
     yield
     await _http_client.aclose()
 
@@ -878,7 +919,7 @@ app = FastAPI(title="CPA — Codex Proxy Adapter for DeepSeek", lifespan=lifespa
 async def health():
     return {
         "status": "ok",
-        "deepseek_key_set": bool(os.environ.get("DEEPSEEK_API_BALANCE_KEY")),
+        "deepseek_key_set": bool(_config("DEEPSEEK_API_BALANCE_KEY", "")),
         "models": list(_DEEPSEEK_MODELS),
         "state_path": str(CPA_STATE_PATH),
         "tool_reasoning_cache_size": len(_tool_reasoning_cache),
@@ -971,6 +1012,7 @@ if __name__ == "__main__":
 
     print(f"CPA starting on {CPA_HOST}:{CPA_PORT}")
     print(f"  DeepSeek endpoint: {DEEPSEEK_BASE}")
-    print(f"  Key configured: {bool(os.environ.get('DEEPSEEK_API_BALANCE_KEY'))}")
+    print(f"  .env path: {_DOTENV_PATH}")
+    print(f"  Key configured: {bool(_config('DEEPSEEK_API_BALANCE_KEY', ''))}")
     print(f"  Models: {', '.join(_DEEPSEEK_MODELS)}")
     uvicorn.run(app, host=CPA_HOST, port=CPA_PORT, log_level="info")

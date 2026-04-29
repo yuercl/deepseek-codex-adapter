@@ -46,6 +46,11 @@ python3 -m venv .venv
 
 ## Configuration
 
+Configuration is read in this order:
+
+1. `.env` in the adapter directory
+2. Process environment variables
+
 Required:
 
 ```bash
@@ -59,12 +64,22 @@ export CPA_HOST="0.0.0.0"
 export CPA_PORT="8080"
 export CPA_STATE_PATH=".cpa_state.json"
 export CPA_DEBUG="0"
+export DEEPSEEK_BASE="https://api.deepseek.com/v1"
 ```
 
 Notes:
 
+- `.env` values take precedence over exported shell variables.
+- The adapter looks for `.env` next to `cpa.py`.
+- Copy [.env.example](/data/deepseek-codex-adapter/.env.example) to `.env` and fill in your values.
 - `CPA_STATE_PATH` controls where the reasoning cache is stored.
 - `CPA_DEBUG=1` enables more verbose streaming logs.
+
+Example setup:
+
+```bash
+cp .env.example .env
+```
 
 ## Start The Adapter
 

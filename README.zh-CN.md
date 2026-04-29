@@ -46,6 +46,11 @@ python3 -m venv .venv
 
 ## 配置
 
+配置读取顺序如下：
+
+1. 适配器目录中的 `.env`
+2. 进程环境变量
+
 必需：
 
 ```bash
@@ -59,12 +64,22 @@ export CPA_HOST="0.0.0.0"
 export CPA_PORT="8080"
 export CPA_STATE_PATH=".cpa_state.json"
 export CPA_DEBUG="0"
+export DEEPSEEK_BASE="https://api.deepseek.com/v1"
 ```
 
 说明：
 
+- `.env` 中的值优先于 shell 中导出的环境变量
+- 适配器会在 `cpa.py` 同目录查找 `.env`
+- 将 [.env.example](/data/deepseek-codex-adapter/.env.example) 复制为 `.env` 后再填写实际配置
 - `CPA_STATE_PATH` 用于指定 reasoning 缓存文件路径
 - `CPA_DEBUG=1` 会打印更详细的流式日志
+
+示例初始化：
+
+```bash
+cp .env.example .env
+```
 
 ## 启动适配器
 
