@@ -101,6 +101,14 @@ http://0.0.0.0:8080
 
 If `.venv` is missing, the startup script now prints the exact setup commands and exits cleanly.
 
+## Stop The Adapter
+
+```bash
+./stop_cpa.sh
+```
+
+The stop script reads the PID from `cpa.pid`, sends SIGTERM to the process, and cleans up the PID file. If the PID file is missing, it falls back to killing the process by name.
+
 ## Verify It Is Running
 
 Health check:
@@ -217,6 +225,7 @@ python3 -m venv .venv
 
 - `cpa.py`
 - `start_cpa.sh`
+- `stop_cpa.sh`
 - `requirements.txt`
 - `test_request_conversion.py`
 - `test_cpa.py`

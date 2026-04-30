@@ -2,6 +2,8 @@
 __pycache__/
 *.pyc
 .DS_Store
+.env
 .cpa_state.json
+.cpa_state.json.tmp
 cpa.log
 cpa.pid
