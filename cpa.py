@@ -57,15 +57,22 @@ _DOTENV = _load_dotenv(_DOTENV_PATH)
 
 
 def _config(name: str, default: str = "") -> str:
-    """Read config from .env first, then process environment, then default."""
+    """Read config from process environment first, then .env, then default.
+
+    Process environment takes precedence so callers can override .env values
+    without editing the file (e.g. CPA_DISABLE_THINKING=1 python cpa.py).
+    """
+    if name in os.environ:
+        return os.environ[name]
     if name in _DOTENV:
         return _DOTENV[name]
-    return os.environ.get(name, default)
+    return default
 
 
 DEEPSEEK_BASE = _config("DEEPSEEK_BASE", "https://api.deepseek.com/v1")
 CPA_HOST = _config("CPA_HOST", "0.0.0.0")
 CPA_PORT = int(_config("CPA_PORT", "8080"))
+CPA_DISABLE_THINKING = _config("CPA_DISABLE_THINKING", "").lower() in ("1", "true", "yes")
 
 THINKING_MODE_FORBIDDEN = {"logprobs", "top_logprobs"}
 THINKING_MODE_IGNORED = {"temperature", "top_p", "presence_penalty", "frequency_penalty"}
@@ -273,23 +280,79 @@ def responses_to_chat(body: dict, session_id: str = "global") -> dict:
     def flush_pending_tool_calls():
         nonlocal pending_tool_calls, pending_reasoning_content
         if pending_tool_calls:
+            call_ids = [tc.get("id", "") for tc in pending_tool_calls]
             msg: dict[str, Any] = {"role": "assistant", "content": "", "tool_calls": pending_tool_calls}
-            reasoning_to_attach = pending_reasoning_content or _lookup_cached_reasoning(
-                session_id, [tc.get("id", "") for tc in pending_tool_calls]
+            reasoning_to_attach = (
+                pending_reasoning_content
+                or _lookup_cached_reasoning(session_id, call_ids)
             )
             if reasoning_to_attach:
                 msg["reasoning_content"] = reasoning_to_attach
                 pending_reasoning_content = ""
+            else:
+                # Fallback: scan existing messages for the most recent assistant
+                # reasoning_content (important when cache misses).
+                for m in reversed(messages):
+                    if m.get("role") == "assistant" and m.get("reasoning_content"):
+                        if not msg.get("reasoning_content"):
+                            msg["reasoning_content"] = m["reasoning_content"]
+                        break
+                if not msg.get("reasoning_content"):
+                    _log(
+                        f"WARNING: no reasoning_content for tool_calls "
+                        f"call_ids={call_ids} pending_reasoning_empty={not pending_reasoning_content} "
+                        f"session={_normalize_session_id(session_id)}"
+                    )
             messages.append(msg)
             pending_tool_calls = []
+
+    def _extract_item_reasoning(item: dict, *, is_reasoning_type: bool = False) -> str:
+        """Extract reasoning text from an input item.
+
+        For reasoning-type items (type == "reasoning"), also checks "content" and
+        "summary" fields since Codex may serialize reasoning text there.
+        For assistant message items, only checks "reasoning_content".
+        """
+        rc = item.get("reasoning_content") or ""
+        if rc:
+            return rc
+        # Only check content/summary fallbacks for reasoning-type items
+        if not is_reasoning_type:
+            return ""
+        content = item.get("content")
+        if isinstance(content, str) and content.strip():
+            return content
+        if isinstance(content, list):
+            parts: list[str] = []
+            for part in content:
+                if isinstance(part, dict):
+                    if part.get("type") == "summary_text":
+                        parts.append(part.get("text", ""))
+                    elif "text" in part:
+                        parts.append(part["text"])
+            return "\n".join(parts)
+        summary = item.get("summary")
+        if isinstance(summary, list):
+            parts = [p.get("text", "") for p in summary if isinstance(p, dict)]
+            return "\n".join(parts)
+        return ""
 
     for i, item in enumerate(input_items):
         item_type = item.get("type")
         role = item.get("role", "user")
-        item_reasoning = item.get("reasoning_content") or ""
 
-        if item_reasoning:
-            pending_reasoning_content = item_reasoning
+        # ── reasoning items: buffer content, skip as message ──
+        if item_type == "reasoning":
+            item_reasoning = _extract_item_reasoning(item, is_reasoning_type=True)
+            if item_reasoning:
+                pending_reasoning_content = item_reasoning
+            else:
+                # Log keys to understand what fields Codex uses for reasoning items
+                _log(f"DEBUG reasoning item without extractable content: keys={list(item.keys())} "
+                     f"has_rc={'reasoning_content' in item} rc_len={len(str(item.get('reasoning_content', '')))} "
+                     f"content_type={type(item.get('content')).__name__} "
+                     f"summary_type={type(item.get('summary')).__name__}")
+            continue
 
         if item_type == "function_call":
             tc = _convert_assistant_tool_call(item)
@@ -308,6 +371,9 @@ def responses_to_chat(body: dict, session_id: str = "global") -> dict:
             continue
 
         if role == "assistant":
+            item_reasoning = _extract_item_reasoning(item)
+            if item_reasoning:
+                pending_reasoning_content = item_reasoning
             content_text = _extract_text(item.get("content"))
             next_item = input_items[i + 1] if i + 1 < len(input_items) else None
             next_type = next_item.get("type") if isinstance(next_item, dict) else None
@@ -321,10 +387,11 @@ def responses_to_chat(body: dict, session_id: str = "global") -> dict:
 
             flush_pending_tool_calls()
             msg: dict[str, Any] = {"role": "assistant", "content": content_text}
-            reasoning_to_attach = item_reasoning or _lookup_cached_message_reasoning(session_id, content_text)
+            reasoning_to_attach = item_reasoning or _lookup_cached_message_reasoning(session_id, content_text) or pending_reasoning_content
             if reasoning_to_attach:
                 msg["reasoning_content"] = reasoning_to_attach
-                pending_reasoning_content = ""
+                # Don't clear pending_reasoning_content — subsequent tool_calls
+                # in the same logical turn may need the same reasoning as fallback.
             if tool_calls := item.get("tool_calls"):
                 converted_tool_calls = [
                     converted for tc in tool_calls
@@ -344,6 +411,15 @@ def responses_to_chat(body: dict, session_id: str = "global") -> dict:
 
     flush_pending_tool_calls()
 
+    thinking = _thinking_enabled(body) and not CPA_DISABLE_THINKING
+
+    if CPA_DISABLE_THINKING:
+        # Strip all reasoning_content from messages — with thinking disabled,
+        # DeepSeek still requires reasoning_content for tool-call turns if present,
+        # so we remove it entirely to avoid the validation error.
+        for m in messages:
+            m.pop("reasoning_content", None)
+
     payload: dict[str, Any] = {
         "model": body.get("model", "deepseek-v4-pro"),
         "messages": messages,
@@ -353,7 +429,6 @@ def responses_to_chat(body: dict, session_id: str = "global") -> dict:
     if "max_output_tokens" in body:
         payload["max_tokens"] = body["max_output_tokens"]
 
-    thinking = _thinking_enabled(body)
     if thinking:
         effort = (body.get("reasoning") or {}).get("effort", "medium")
         budget_map = {"low": 2048, "medium": 4096, "high": 8000, "max": 32000}
@@ -362,6 +437,9 @@ def responses_to_chat(body: dict, session_id: str = "global") -> dict:
         payload["max_tokens"] = max(payload.get("max_tokens", 32000), 32000)
         sanitize_for_thinking(payload)
     else:
+        if CPA_DISABLE_THINKING:
+            # DeepSeek defaults thinking to enabled, so we must explicitly disable it
+            payload["thinking"] = {"type": "disabled"}
         for param in ("temperature", "top_p"):
             if param in body:
                 payload[param] = body[param]
