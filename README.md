@@ -1,3 +1,5 @@
+
+
 # DeepSeek Codex Adapter
 
 [中文说明](README.zh-CN.md)
@@ -71,7 +73,7 @@ Notes:
 
 - `.env` values take precedence over exported shell variables.
 - The adapter looks for `.env` next to `cpa.py`.
-- Copy [.env.example](/data/deepseek-codex-adapter/.env.example) to `.env` and fill in your values.
+- Copy [.env.example](.env.example) to `.env` and fill in your values.
 - `CPA_STATE_PATH` controls where the reasoning cache is stored.
 - `CPA_DEBUG=1` enables more verbose streaming logs.
 
@@ -150,7 +152,7 @@ You can test the adapter without Codex first:
 
 ```bash
 curl -N http://127.0.0.1:8080/v1/responses \
-  -H "Content-Type: application/json" \
+  -H "Content-Type": "application/json" \
   -H "Authorization: Bearer dummy" \
   -d '{
     "model": "deepseek-v4-flash",
